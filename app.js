@@ -104,6 +104,7 @@
 
   function getPoint(event) {
     const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
     return {
       x: Math.max(0, Math.min(canvas.width, (event.clientX - rect.left) * canvas.width / rect.width)),
       y: Math.max(0, Math.min(canvas.height, (event.clientY - rect.top) * canvas.height / rect.height))
@@ -148,7 +149,14 @@
 
   canvasDimensions.addEventListener('submit', event => {
     event.preventDefault();
-    setCanvasSize({ width: canvasWidth.valueAsNumber, height: canvasHeight.valueAsNumber });
+    const rawW = canvasWidth.valueAsNumber;
+    const rawH = canvasHeight.valueAsNumber;
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH)) return;
+    const width = Math.max(144, Math.min(2400, Math.round(rawW)));
+    const height = Math.max(144, Math.min(2400, Math.round(rawH)));
+    canvasWidth.value = width;
+    canvasHeight.value = height;
+    setCanvasSize({ width, height });
   });
 
   textSize.addEventListener('change', render);
@@ -491,11 +499,12 @@
     workspaceDivider.addEventListener('pointerup', stopSplitDrag);
     workspaceDivider.addEventListener('pointercancel', stopSplitDrag);
     workspaceDivider.addEventListener('keydown', event => {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      if (narrowLayout.matches || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
       event.preventDefault();
       const first = workspace.children[0].getBoundingClientRect().width;
-      const next = Math.max(260, Math.min(workspace.clientWidth - 310, first + (event.key === 'ArrowRight' ? 24 : -24)));
-      setPaneSplit(next / (workspace.clientWidth - 26));
+      const maxWidth = Math.max(260, workspace.clientWidth - 310);
+      const next = Math.max(260, Math.min(maxWidth, first + (event.key === 'ArrowRight' ? 24 : -24)));
+      setPaneSplit(next / Math.max(1, workspace.clientWidth - 26));
     });
   }
 
@@ -631,23 +640,28 @@
   function finishDrawing(event) {
     if (event.pointerId !== state.pointerId) return;
     state.pointerId = null;
+    const cancelled = event.type === 'pointercancel';
     if (state.erasePoint && event.type === 'pointerup') {
       eraseTo(getPoint(event), getTouchTolerance(event));
     }
     if (state.draft) {
       const draft = state.draft;
       state.draft = null;
-      const b = getBounds(draft);
-      if (b.w > 2 || b.h > 2 || draft.type === 'freehand') {
-        saveUndo();
-        addObject(draft);
+      if (!cancelled) {
+        const b = getBounds(draft);
+        if (b.w > 2 || b.h > 2 || draft.type === 'freehand') {
+          saveUndo();
+          addObject(draft);
+        }
       }
     }
     // Selection alone is not an edit. Commit a snapshot only if a move or resize changed an object.
     const original = state.resizeSnapshot || state.movedObjectSnapshot;
     if (original) {
-      const current = getObject(original.id);
-      if (current && JSON.stringify(current) !== JSON.stringify(original)) {
+      const idx = state.objects.findIndex(object => object.id === original.id);
+      if (cancelled && idx >= 0) {
+        state.objects[idx] = original;
+      } else if (idx >= 0 && JSON.stringify(state.objects[idx]) !== JSON.stringify(original)) {
         saveUndo(state.objects.map(object => object.id === original.id ? original : object));
       }
     }
@@ -741,10 +755,12 @@
     return grid;
   }
 
-  function put(grid, x, y, char) {
+  function put(grid, x, y, char, force = false) {
     x = Math.round(x); y = Math.round(y);
     if (y >= 0 && y < conversion.rows && x >= 0 && x < conversion.columns) {
-      if (grid.edges[y][x] && char !== ' ' && !['-', '|', '─', '│'].includes(char)) {
+      if (force) {
+        grid[y][x] = char;
+      } else if (grid.edges[y][x] && char !== ' ' && !['-', '|', '─', '│'].includes(char)) {
         if (char === '/' || char === '\\') grid[y][x] = char === '/' ? '╱' : '╲';
         else grid[y][x] = char;
       } else if (!grid.edges[y][x] || char === ' ' || char === '/' || char === '\\') {
@@ -771,15 +787,23 @@
     const isVertical = x0 === x1;
     const startX = x0, startY = y0;
     while (true) {
+      const isStart = x0 === startX && y0 === startY;
+      const isEnd = x0 === x1 && y0 === y1;
       if (isHorizontal) {
-        putEdge(grid, x0, y0, ['left', 'right']);
+        const dirs = [];
+        if (!isStart) dirs.push(sx > 0 ? 'left' : 'right');
+        if (!isEnd) dirs.push(sx > 0 ? 'right' : 'left');
+        if (dirs.length) putEdge(grid, x0, y0, dirs);
       } else if (isVertical) {
-        putEdge(grid, x0, y0, ['up', 'down']);
+        const dirs = [];
+        if (!isStart) dirs.push(sy > 0 ? 'up' : 'down');
+        if (!isEnd) dirs.push(sy > 0 ? 'down' : 'up');
+        if (dirs.length) putEdge(grid, x0, y0, dirs);
       } else {
         const chosen = Math.abs(x1 - startX) > Math.abs(y1 - startY) ? (char === '|' ? '-' : char) : (char === '-' ? '|' : char);
         put(grid, x0, y0, chosen);
       }
-      if (x0 === x1 && y0 === y1) break;
+      if (isEnd) break;
       const e2 = 2 * error;
       if (e2 >= dy) { error += dy; x0 += sx; }
       if (e2 <= dx) { error += dx; y0 += sy; }
@@ -791,7 +815,7 @@
     text.split('\n').forEach((line, row) => {
       Array.from(line).forEach((char, column) => {
         const x = mapped.x + column, y = mapped.y + row;
-        if (x < conversion.columns && y < conversion.rows) put(grid, x, y, char);
+        if (x < conversion.columns && y < conversion.rows) put(grid, x, y, char, true);
         else if (char.trim()) textClipped = true;
       });
     });
@@ -831,15 +855,17 @@
       const points = routePoints(object);
       const route = points.map(mapPoint);
       let hasVisibleSegment = false;
+      let lastSeg = null;
       for (let i = 1; i < route.length; i++) {
         const a = route[i - 1], b = route[i];
         if (a.x === b.x && a.y === b.y) continue;
         hasVisibleSegment = true;
+        lastSeg = { dx: b.x - a.x, dy: b.y - a.y };
         plotLine(grid, a, b, a.y === b.y ? '-' : '|');
       }
       const end = route.at(-1);
-      const dx = points.at(-1).x - points.at(-2).x;
-      const dy = points.at(-1).y - points.at(-2).y;
+      const dx = lastSeg ? lastSeg.dx : points.at(-1).x - points.at(-2).x;
+      const dy = lastSeg ? lastSeg.dy : points.at(-1).y - points.at(-2).y;
       if (object.type === 'arrow') {
         const head = dy === 0 ? (dx >= 0 ? '>' : '<') : (dy > 0 ? 'v' : '^');
         put(grid, end.x, end.y, head);
